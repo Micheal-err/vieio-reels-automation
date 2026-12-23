@@ -257,6 +257,7 @@ async function loadInsights(silent = true) {
       </div>
     `).join('');
   } catch (e) {
+    $('insights-list').innerHTML = `<p class="muted">Could not load Instagram stats: ${esc(e.message)}</p>`;
     if (!silent) showToast(e.message, 'error');
   }
 }

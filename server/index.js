@@ -167,12 +167,22 @@ async function ensureDriveSynced(captionOverride = '') {
 
   const folderId = extractDriveFolderId(setting('drive_folder_id', process.env.GDRIVE_FOLDER_ID || ''));
   const caption = (captionOverride || setting('default_caption', '') || process.env.DEFAULT_CAPTION || '').trim();
-  if (!folderId || !caption) return;
+  if (!folderId) {
+    setSetting('last_message', 'Missing GDRIVE_FOLDER_ID.');
+    return;
+  }
+  if (!caption) {
+    setSetting('last_message', 'Set DEFAULT_CAPTION in Render Environment (or enter a caption above and click Sync from Google Drive).');
+    return;
+  }
 
   const driveFiles = await listDriveFiles(folderId);
   const existing = new Set(db.prepare('SELECT drive_file_id FROM videos WHERE drive_file_id IS NOT NULL').all().map(r => r.drive_file_id));
   const toAdd = driveFiles.filter(f => !existing.has(f.id));
-  if (!toAdd.length) return;
+  if (!toAdd.length) {
+    if (!driveFiles.length) setSetting('last_message', 'No .mp4 files found in Google Drive folder. Check folder sharing ("Anyone with the link") and file extensions.');
+    return;
+  }
 
   const max = db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS n FROM videos').get().n;
   const insertVideo = db.prepare('INSERT INTO videos(id,filename,original_name,caption,drive_file_id,sort_order,created_at) VALUES(?,?,?,?,?,?,?)');
@@ -546,7 +556,11 @@ cron.schedule(dailyCron, () => {
 });
 
 app.get('/api/status', auth, async (_req, res) => {
-  await ensureDriveSynced().catch(() => { });
+  try {
+    await ensureDriveSynced();
+  } catch (e) {
+    setSetting('last_message', `Auto-sync error: ${e.message}`);
+  }
   const videos = db.prepare('SELECT id, original_name, caption, cover_filename, drive_file_id, sort_order, created_at FROM videos ORDER BY sort_order').all();
   const jobs = queueRows();
   res.json({
