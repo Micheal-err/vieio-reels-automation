@@ -791,6 +791,26 @@ app.use((err, _req, res, _next) => {
   res.status(400).json({ error: err.message || 'Request failed' });
 });
 
+async function autoStartOnBoot() {
+  try {
+    requireConfig();
+    await ensureDriveSynced();
+    if (setting('auto_paused', '0') === '1') return;
+    const limit = getDailyLimit();
+    const countToday = getDailyCount();
+    const pending = db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('pending','processing')").get().n;
+    if (pending > 0 && countToday < limit && setting('running', '0') !== '1') {
+      setSetting('running', '1');
+      setSetting('next_run_at', Date.now());
+      setSetting('last_message', `Auto-started today's batch (${countToday}/${limit} done today).`);
+      processNextBatch();
+    }
+  } catch (err) {
+    setSetting('last_message', err.message);
+  }
+}
+
 app.listen(PORT, () => {
   console.log(`Reels Drive automation server running at http://localhost:${PORT}`);
+  autoStartOnBoot();
 });
