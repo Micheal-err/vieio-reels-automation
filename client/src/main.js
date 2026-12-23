@@ -73,18 +73,25 @@ root.innerHTML = `
 
     <section class="panel">
       <div class="sectionhead">
-        <h2>3. Publishing queue</h2>
-        <span id="state" class="pill"><span class="dot"></span>Stopped</span>
+        <h2>3. Publishing queue &amp; Auto-Pilot</h2>
+        <div class="pill-group">
+          <span id="auto-pill" class="pill"><span class="dot"></span>Auto-Upload: Active</span>
+          <span id="state" class="pill"><span class="dot"></span>Stopped</span>
+        </div>
       </div>
 
-      <div class="stats">
+      <div class="stats stats-6">
         <div><b id="today">0 / 5</b><small>Today&apos;s batch</small></div>
-        <div><b id="pending">0</b><small>Pending jobs</small></div>
-        <div><b id="done">0</b><small>Published jobs</small></div>
-        <div><b id="failed">0</b><small>Failed jobs</small></div>
+        <div><b id="done">0</b><small>Uploaded (All time)</small></div>
+        <div><b id="pending">0</b><small>Remaining</small></div>
+        <div><b id="views">&mdash;</b><small>Total Views</small></div>
+        <div><b id="likes">&mdash;</b><small>Total Likes</small></div>
+        <div><b id="comments">&mdash;</b><small>Comments</small></div>
+        <div class="hidden"><b id="failed">0</b></div>
       </div>
 
       <div class="actions">
+        <button id="toggle-auto" class="secondary" disabled>Pause Auto-Upload</button>
         <button id="start" disabled>Start today&apos;s batch</button>
         <button id="stop" class="danger hidden">Stop queue</button>
         <button id="retry" class="secondary" disabled>Retry failed</button>
@@ -93,7 +100,18 @@ root.innerHTML = `
 
       <div id="message" class="status-banner">Connect to load queue.</div>
       <div id="accounts" class="accounts"></div>
+      <div id="next-batch" class="next-batch"></div>
       <div id="queue" class="queue"></div>
+    </section>
+
+    <section class="panel">
+      <div class="sectionhead">
+        <h2>4. Published Reels &amp; Instagram Stats</h2>
+        <button id="refresh-insights" class="secondary small-btn" disabled>Refresh Stats</button>
+      </div>
+      <div id="insights-list" class="queue">
+        <p class="muted">Connect to load views, likes, and comments from Instagram.</p>
+      </div>
     </section>
 
     <footer>Videos synced from Google Drive are downloaded temporarily only when it is their turn to publish and removed immediately after.</footer>
@@ -173,6 +191,8 @@ function updateControls() {
   const connected = Boolean(s);
   $('upload').disabled = !connected || !$('files').files.length;
   $('sync-drive').disabled = !connected;
+  $('toggle-auto').disabled = !connected;
+  $('refresh-insights').disabled = !connected;
 
   if (!connected) {
     $('start').disabled = true;
@@ -182,6 +202,8 @@ function updateControls() {
     $('reset').disabled = true;
     return;
   }
+
+  $('toggle-auto').textContent = s.autoPaused ? 'Resume Auto-Upload' : 'Pause Auto-Upload';
 
   const pendingCount = s.jobs.filter(j => j.status === 'pending' || j.status === 'processing').length;
   const failedCount = s.jobs.filter(j => j.status === 'failed').length;
@@ -203,6 +225,42 @@ function updateControls() {
   }
 }
 
+let insightsLoaded = false;
+async function loadInsights(silent = true) {
+  if (!$('key').value.trim()) return;
+  try {
+    const res = await request('/api/insights');
+    insightsLoaded = true;
+    const fmt = n => Number(n || 0).toLocaleString();
+    $('views').textContent = fmt(res.totals.views);
+    $('likes').textContent = fmt(res.totals.likes);
+    $('comments').textContent = fmt(res.totals.comments);
+
+    if (!res.items.length) {
+      $('insights-list').innerHTML = '<p class="muted">No Reels published to Instagram yet.</p>';
+      return;
+    }
+    $('insights-list').innerHTML = res.items.map(m => `
+      <div class="video">
+        <div class="video-title">
+          <b>${esc(new Date(m.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }))}</b>
+          ${m.permalink ? `<a class="pill cover-pill link-pill" href="${esc(m.permalink)}" target="_blank" rel="noopener">View on Instagram &nearr;</a>` : ''}
+        </div>
+        ${m.caption ? `<p class="caption-preview">${esc(m.caption)}</p>` : ''}
+        <div class="jobrow">
+          <span class="status published">Views: ${fmt(m.views)}</span>
+          <span class="status pending">Likes: ${fmt(m.likes)}</span>
+          <span class="status pending">Comments: ${fmt(m.comments)}</span>
+          <span class="status pending">Shares: ${fmt(m.shares)}</span>
+          <span class="status pending">Saved: ${fmt(m.saved)}</span>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    if (!silent) showToast(e.message, 'error');
+  }
+}
+
 async function refresh(silent = false) {
   if (!$('key').value.trim()) {
     if (!silent) showToast('Enter your Admin Key first.', 'error');
@@ -221,6 +279,12 @@ async function refresh(silent = false) {
     $('state').innerHTML = `<span class="dot"></span>${s.running ? 'Running' : 'Stopped'}`;
     $('state').className = `pill ${s.running ? 'green' : ''}`;
 
+    $('auto-pill').innerHTML = `<span class="dot"></span>Auto-Upload: ${s.autoPaused ? 'Paused' : 'Active'}`;
+    $('auto-pill').className = `pill ${s.autoPaused ? 'amber' : 'green'}`;
+
+    if (!$('caption').value.trim() && s.defaultCaption) $('caption').value = s.defaultCaption;
+    if (s.driveFolderId && !$('drive-url').dataset.edited) $('drive-url').value = s.driveFolderId;
+
     const pendingCount = s.jobs.filter(j => j.status === 'pending' || j.status === 'processing').length;
     const doneCount = s.jobs.filter(j => j.status === 'published').length;
     const failedCount = s.jobs.filter(j => j.status === 'failed').length;
@@ -229,6 +293,8 @@ async function refresh(silent = false) {
     $('pending').textContent = pendingCount;
     $('done').textContent = doneCount;
     $('failed').textContent = failedCount;
+
+    if (!insightsLoaded) loadInsights(true);
 
     renderStatusBanner();
     updateControls();
@@ -249,6 +315,16 @@ async function refresh(silent = false) {
     }
 
     const allVideos = [...groups.values()];
+    const pendingVideos = allVideos.filter(v => v.jobs.some(j => j.status === 'pending' || j.status === 'processing'));
+    const nextBatch = pendingVideos.slice(0, s.dailyLimit);
+    const nextLabel = s.dailyCount >= s.dailyLimit ? 'Scheduled for Tomorrow (09:00 AM IST)' : 'Next Batch to Upload';
+    $('next-batch').innerHTML = nextBatch.length
+      ? `<div class="next-box">
+          <div class="next-head"><b>${nextLabel}</b><span class="pill cover-pill">${nextBatch.length} Reels</span></div>
+          <ol class="next-list">${nextBatch.map(v => `<li>${esc(v.name)}</li>`).join('')}</ol>
+        </div>`
+      : '';
+
     const activeFirst = [
       ...allVideos.filter(v => v.jobs.some(j => j.status !== 'published')),
       ...allVideos.filter(v => v.jobs.every(j => j.status === 'published')).slice(-10)
@@ -413,6 +489,19 @@ $('upload').onclick = () => withLoading($('upload'), 'Uploading...', async () =>
   await refresh(true);
   showToast(`Added ${res.uploaded} video(s)${res.hasCover ? ' with cover' : ''} to queue.`, 'success');
 }).catch(e => showToast(e.message, 'error'));
+
+$('toggle-auto').onclick = () => withLoading($('toggle-auto'), 'Updating...', async () => {
+  const nextPaused = !lastStatus?.autoPaused;
+  await request('/api/auto-pause', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paused: nextPaused })
+  });
+  await refresh(true);
+  showToast(nextPaused ? 'Daily auto-upload paused.' : 'Daily auto-upload resumed.', 'info');
+}).catch(e => showToast(e.message, 'error'));
+
+$('refresh-insights').onclick = () => withLoading($('refresh-insights'), 'Refreshing...', () => loadInsights(false));
 
 $('start').onclick = () => withLoading($('start'), 'Starting...', async () => {
   await request('/api/start', { method: 'POST' });

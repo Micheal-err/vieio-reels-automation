@@ -86,13 +86,25 @@ async function loadRemoteState() {
 async function saveRemoteState() {
   if (!GIST_ID || !GH_TOKEN) return;
   try {
-    const publishedDriveIds = db.prepare(`
-      SELECT v.drive_file_id FROM videos v
-      WHERE v.drive_file_id IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.video_id=v.id AND j.status != 'published')
-    `).all().map(r => r.drive_file_id);
+    const publishedRows = db.prepare(`
+      SELECT v.drive_file_id, v.original_name, j.media_id, j.account_key, j.updated_at
+      FROM videos v
+      JOIN jobs j ON j.video_id = v.id
+      WHERE v.drive_file_id IS NOT NULL AND j.status = 'published'
+      ORDER BY v.sort_order
+    `).all();
+    const publishedDriveIds = [...new Set(publishedRows.map(r => r.drive_file_id))];
+    const publishedItems = publishedRows.map(r => ({
+      driveId: r.drive_file_id,
+      name: r.original_name,
+      mediaId: r.media_id || null,
+      accountKey: r.account_key,
+      publishedAt: r.updated_at
+    }));
     const payload = {
       publishedDriveIds,
+      publishedItems,
+      autoPaused: setting('auto_paused', '0') === '1',
       dailyDate: setting('daily_date', todayStr()),
       dailyCount: Number(setting('daily_count', '0')) || 0,
       updatedAt: now()
@@ -116,22 +128,30 @@ async function ensureDriveSynced(captionOverride = '') {
     remoteStateLoaded = true;
     const remote = await loadRemoteState();
     if (remote) {
+      if (typeof remote.autoPaused === 'boolean') {
+        setSetting('auto_paused', remote.autoPaused ? '1' : '0');
+      }
       if (remote.dailyDate === todayStr() && Number.isFinite(remote.dailyCount)) {
         setSetting('daily_date', remote.dailyDate);
         setSetting('daily_count', String(Math.max(Number(setting('daily_count', '0')) || 0, remote.dailyCount)));
       }
-      if (Array.isArray(remote.publishedDriveIds) && remote.publishedDriveIds.length) {
+      const items = Array.isArray(remote.publishedItems) && remote.publishedItems.length
+        ? remote.publishedItems
+        : (Array.isArray(remote.publishedDriveIds) ? remote.publishedDriveIds.map(id => ({ driveId: id })) : []);
+      if (items.length) {
         const existing = new Set(db.prepare('SELECT drive_file_id FROM videos WHERE drive_file_id IS NOT NULL').all().map(r => r.drive_file_id));
         const insertVideo = db.prepare('INSERT INTO videos(id,filename,original_name,caption,drive_file_id,sort_order,created_at) VALUES(?,?,?,?,?,?,?)');
-        const insertJob = db.prepare('INSERT INTO jobs(video_id,account_key,status,updated_at) VALUES(?,?,?,?)');
+        const insertJob = db.prepare('INSERT INTO jobs(video_id,account_key,status,media_id,updated_at) VALUES(?,?,?,?,?)');
         let max = db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS n FROM videos').get().n;
         db.exec('BEGIN');
         try {
-          for (const driveId of remote.publishedDriveIds) {
-            if (existing.has(driveId)) continue;
+          for (const item of items) {
+            if (!item.driveId || existing.has(item.driveId)) continue;
+            existing.add(item.driveId);
             const id = crypto.randomUUID();
-            insertVideo.run(id, null, `${driveId}.mp4`, captionOverride || process.env.DEFAULT_CAPTION || 'AI Reel', driveId, ++max, now());
-            for (const a of accounts) insertJob.run(id, a.key, 'published', now());
+            const ts = item.publishedAt || now();
+            insertVideo.run(id, null, item.name || `${item.driveId}.mp4`, captionOverride || process.env.DEFAULT_CAPTION || 'AI Reel', item.driveId, ++max, ts);
+            for (const a of accounts) insertJob.run(id, a.key, 'published', item.mediaId || null, ts);
           }
           db.exec('COMMIT');
         } catch (e) {
@@ -525,20 +545,79 @@ cron.schedule(dailyCron, () => {
   }
 });
 
-app.get('/api/status', auth, (_req, res) => {
+app.get('/api/status', auth, async (_req, res) => {
+  await ensureDriveSynced().catch(() => { });
   const videos = db.prepare('SELECT id, original_name, caption, cover_filename, drive_file_id, sort_order, created_at FROM videos ORDER BY sort_order').all();
   const jobs = queueRows();
   res.json({
     running: setting('running', '0') === '1',
+    autoPaused: setting('auto_paused', '0') === '1',
     nextRunAt: Number(setting('next_run_at', '0')),
     lastMessage: setting('last_message', 'Queue ready.'),
     dailyLimit: getDailyLimit(),
     dailyCount: getDailyCount(),
     driveFolderId: setting('drive_folder_id', process.env.GDRIVE_FOLDER_ID || ''),
+    defaultCaption: setting('default_caption', process.env.DEFAULT_CAPTION || ''),
     videos,
     jobs,
     accounts: accounts.map(a => ({ key: a.key, label: a.label, configured: Boolean(a.igId && a.token) }))
   });
+});
+
+app.get('/api/insights', auth, async (_req, res) => {
+  try {
+    const items = [];
+    const totals = { views: 0, likes: 0, comments: 0, shares: 0, saved: 0, reach: 0 };
+
+    for (const account of accounts) {
+      if (!account.igId || !account.token) continue;
+      const mediaRes = await graph('GET', `${account.igId}/media`, account, {
+        fields: 'id,caption,like_count,comments_count,media_type,permalink,timestamp',
+        limit: '25'
+      });
+      const list = Array.isArray(mediaRes.data) ? mediaRes.data : [];
+      for (const m of list) {
+        let views = 0, reach = 0, saved = 0, shares = 0;
+        try {
+          const ins = await graph('GET', `${m.id}/insights`, account, { metric: 'views,reach,saved,shares' });
+          for (const entry of ins.data || []) {
+            const val = entry.values?.[0]?.value ?? 0;
+            if (entry.name === 'views') views = val;
+            if (entry.name === 'reach') reach = val;
+            if (entry.name === 'saved') saved = val;
+            if (entry.name === 'shares') shares = val;
+          }
+        } catch {
+          // Insights may be unavailable for very new media or missing insight scope
+        }
+        const likes = Number(m.like_count || 0);
+        const comments = Number(m.comments_count || 0);
+        totals.views += views;
+        totals.likes += likes;
+        totals.comments += comments;
+        totals.shares += shares;
+        totals.saved += saved;
+        totals.reach += reach;
+        items.push({
+          id: m.id,
+          accountLabel: account.label,
+          mediaType: m.media_type,
+          permalink: m.permalink,
+          timestamp: m.timestamp,
+          caption: m.caption || '',
+          views,
+          likes,
+          comments,
+          shares,
+          saved,
+          reach
+        });
+      }
+    }
+    res.json({ ok: true, totals, items });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to fetch Instagram insights' });
+  }
 });
 
 app.post('/api/sync-drive', auth, async (req, res) => {
@@ -618,11 +697,22 @@ app.post('/api/upload', auth, uploadFields, (req, res) => {
   res.json({ uploaded: videoFiles.length, hasCover: Boolean(coverFile) });
 });
 
-async function startQueueHandler(_req, res) {
+async function startQueueHandler(req, res) {
   try {
     requireConfig();
     await ensureDriveSynced();
   } catch (e) { return res.status(400).json({ error: e.message }); }
+
+  const isDailyCron = req.path === '/api/run-daily';
+  if (isDailyCron && setting('auto_paused', '0') === '1') {
+    setSetting('last_message', 'Daily auto-upload skipped because Auto-Upload is paused.');
+    return res.json({ ok: true, skipped: true, reason: 'Auto-upload is paused from dashboard.' });
+  }
+  if (!isDailyCron && setting('auto_paused', '0') === '1') {
+    setSetting('auto_paused', '0');
+    await saveRemoteState();
+  }
+
   const limit = getDailyLimit();
   const countToday = getDailyCount();
   if (countToday >= limit) {
@@ -646,6 +736,15 @@ async function startQueueHandler(_req, res) {
 app.post('/api/start', auth, startQueueHandler);
 app.post('/api/run-daily', auth, startQueueHandler);
 app.get('/api/run-daily', auth, startQueueHandler);
+
+app.post('/api/auto-pause', auth, async (req, res) => {
+  const paused = Boolean(req.body?.paused);
+  setSetting('auto_paused', paused ? '1' : '0');
+  if (paused) setSetting('running', '0');
+  setSetting('last_message', paused ? 'Daily auto-upload paused. Click Resume Auto-Upload when ready.' : 'Daily auto-upload resumed (09:00 AM IST).');
+  await saveRemoteState();
+  res.json({ ok: true, autoPaused: paused });
+});
 
 app.post('/api/pause', auth, (_req, res) => {
   setSetting('running', '0');
