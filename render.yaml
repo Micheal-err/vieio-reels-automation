@@ -1,0 +1,48 @@
+services:
+  - type: web
+    name: instagram-reels-automation-server
+    runtime: node
+    rootDir: server
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22.14.0"
+      - key: ADMIN_KEY
+        sync: false
+      - key: IG_API_VERSION
+        value: v27.0
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: ACCOUNT_1_LABEL
+        value: Creator account 1
+      - key: ACCOUNT_1_IG_ID
+        sync: false
+      - key: ACCOUNT_1_TOKEN
+        sync: false
+      - key: ACCOUNT_2_LABEL
+        value: vieio.ai
+      - key: ACCOUNT_2_IG_ID
+        sync: false
+      - key: ACCOUNT_2_TOKEN
+        sync: false
+      - key: ACTIVE_ACCOUNTS
+        value: ACCOUNT_2
+      - key: INTERVAL_SECONDS
+        value: "30"
+      - key: GDRIVE_FOLDER_ID
+        value: 1kocgFg0rzsMCtXsrWiOH_oditWshBpbV
+      - key: GDRIVE_API_KEY
+        sync: false
+      - key: DEFAULT_CAPTION
+        sync: false
+      - key: STATE_GIST_ID
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: DAILY_LIMIT
+        value: "5"
+      - key: DAILY_CRON
+        value: "0 9 * * *"
